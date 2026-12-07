@@ -23,6 +23,7 @@ import type {
   AnthropicMessage,
   AnthropicMessagesPayload,
   AnthropicTextBlock,
+  AnthropicTool,
   AnthropicToolResultBlock,
   AnthropicToolResultContentBlock,
   AnthropicUserContentBlock,
@@ -46,8 +47,7 @@ const CLAUDE_CODE_CCH_SEGMENT_PATTERN = /(^|;\s*)cch=[^;]+;/u
 
 type AnthropicAttachmentBlock = AnthropicImageBlock | AnthropicDocumentBlock
 type AnthropicMessageContentBlock =
-  | AnthropicUserContentBlock
-  | AnthropicAssistantContentBlock
+  AnthropicUserContentBlock | AnthropicAssistantContentBlock
 
 const createTextBlock = (text: string): AnthropicTextBlock => ({
   type: "text",
@@ -103,7 +103,13 @@ const normalizeSystemContentForMerge = (
   }
 
   return content.flatMap((block) => {
-    const normalized = normalizeSystemStringForMerge(block.text)
+    // Tool blocks are folded into `tools` and carry no text to merge.
+    const text = block?.text
+    if (typeof text !== "string") {
+      return []
+    }
+
+    const normalized = normalizeSystemStringForMerge(text)
     if (typeof normalized === "string") {
       return [{ ...block, text: normalized }]
     }
@@ -114,6 +120,78 @@ const normalizeSystemContentForMerge = (
       : normalizedBlock,
     )
   })
+}
+
+type SystemToolOperation =
+  | { operation: "add"; tool: AnthropicTool }
+  | { operation: "remove"; name: string }
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null
+
+const isAnthropicToolDefinition = (value: unknown): value is AnthropicTool =>
+  isRecord(value)
+  && typeof value.name === "string"
+  && isRecord(value.input_schema)
+
+// Claude Code declares tools loaded mid-conversation (and re-declares the ones
+// loaded before a compact) with `tool_addition` / `tool_removal` blocks inside a
+// system message instead of re-sending `tools`. Models that cannot take
+// mid-conversation system messages need those tools in `tools` itself, so fold
+// the blocks in while the system message is merged away.
+const toSystemToolOperation = (
+  block: unknown,
+): SystemToolOperation | undefined => {
+  if (!isRecord(block) || !isRecord(block.tool)) {
+    return undefined
+  }
+  const tool = block.tool
+
+  if (block.type === "tool_removal" && typeof tool.name === "string") {
+    return { operation: "remove", name: tool.name }
+  }
+
+  // A `tool_reference` addition only activates a tool that `tools` already declares.
+  if (
+    block.type === "tool_addition"
+    && tool.type === "tool_definition"
+    && isAnthropicToolDefinition(tool.definition)
+  ) {
+    return { operation: "add", tool: tool.definition }
+  }
+
+  return undefined
+}
+
+const applyToolOperation = (
+  tools: Array<AnthropicTool> | undefined,
+  operation: SystemToolOperation,
+): Array<AnthropicTool> | undefined => {
+  if (operation.operation === "remove") {
+    return tools?.filter((tool) => tool.name !== operation.name)
+  }
+
+  if (tools?.some((tool) => tool.name === operation.tool.name)) {
+    return tools
+  }
+
+  return [...(tools ?? []), operation.tool]
+}
+
+const applySystemToolOperations = (
+  payload: AnthropicMessagesPayload,
+  content: string | Array<AnthropicTextBlock>,
+): void => {
+  if (typeof content === "string") {
+    return
+  }
+
+  for (const block of content) {
+    const operation = toSystemToolOperation(block)
+    if (operation) {
+      payload.tools = applyToolOperation(payload.tools, operation)
+    }
+  }
 }
 
 const toSystemTextBlocks = (
@@ -223,7 +301,13 @@ export const normalizeSystemMessages = (
 
   for (const message of payload.messages) {
     if (message.role === "system") {
+      applySystemToolOperations(payload, message.content)
+
       const normalizedContent = normalizeSystemContentForMerge(message.content)
+      // A system message can consist solely of tool blocks.
+      if (normalizedContent.length === 0) {
+        continue
+      }
       const previousMessage = normalizedMessages.at(-1)
       if (previousMessage?.role === "user") {
         prependSystemContentToUserMessage(previousMessage, normalizedContent)
@@ -976,11 +1060,7 @@ export const prepareMessagesApiPayload = (
     const reasoningEffort = selectedModel.capabilities.supports.reasoning_effort
     if (reasoningEffort && !reasoningEffort.includes(effort)) {
       effort = reasoningEffort.at(-1) as
-        | "low"
-        | "medium"
-        | "high"
-        | "xhigh"
-        | "max"
+        "low" | "medium" | "high" | "xhigh" | "max"
     }
     payload.output_config = {
       ...payload.output_config,

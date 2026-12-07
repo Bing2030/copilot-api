@@ -19,9 +19,8 @@ const actualConfigModule = await import("~/lib/config")
 const actualModelsModule = await import("~/lib/models")
 const actualUtilsModule = await import("~/lib/utils")
 const { responsesUtilsDependencies } = await import("~/routes/responses/utils")
-const actualProviderMessagesModule = await import(
-  "~/routes/provider/messages/handler"
-)
+const actualProviderMessagesModule =
+  await import("~/routes/provider/messages/handler")
 
 const state = {
   ...actualStateModule.state,
@@ -458,6 +457,52 @@ describe("messages handler orchestration", () => {
         role: "user",
         content: "next question",
       },
+    ])
+  })
+
+  test("declares tools from Claude Code post-compact system messages instead of failing", async () => {
+    const bashTool = { name: "Bash", input_schema: { type: "object" } }
+    const searchTool = {
+      name: "mcp__docs__search",
+      input_schema: { type: "object" },
+    }
+    const summary =
+      "This session is being continued from a previous conversation."
+    const payload = createPayload({
+      model: "gemini-2.5-pro",
+      tools: [bashTool],
+      // After a compact, Claude Code re-declares the tools loaded before it in
+      // a system message made of text-less tool blocks.
+      messages: [
+        { role: "user", content: summary },
+        {
+          role: "system",
+          content: [
+            {
+              type: "tool_addition",
+              tool: { type: "tool_definition", definition: searchTool },
+            },
+          ],
+        },
+      ] as unknown as AnthropicMessagesPayload["messages"],
+    })
+
+    const app = createApp()
+    const response = await app.request("/", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("chat")
+
+    const [, forwardedPayload] = handleWithChatCompletions.mock.calls[0]
+    expect(forwardedPayload.tools).toEqual([bashTool, searchTool])
+    expect(forwardedPayload.messages).toEqual([
+      { role: "user", content: summary },
     ])
   })
 
