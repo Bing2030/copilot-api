@@ -5,12 +5,7 @@ import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
 const actualConfigModule = await import("~/lib/config")
 
 let mockedReasoningEffort:
-  | "none"
-  | "minimal"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh" = "xhigh"
+  "none" | "minimal" | "low" | "medium" | "high" | "xhigh" = "xhigh"
 
 await mock.module("~/lib/config", () => ({
   ...actualConfigModule,
@@ -295,6 +290,217 @@ describe("normalizeSystemMessages", () => {
           {
             type: "text",
             text: "hello",
+          },
+        ],
+      },
+    ])
+  })
+})
+
+describe("normalizeSystemMessages late tool additions", () => {
+  // Claude Code 2.1.3xx re-declares tools loaded before a compact with
+  // tool_addition / tool_removal blocks inside a mid-conversation system
+  // message. None of these blocks carry text.
+  const searchTool = {
+    name: "mcp__docs__search",
+    description: "Search the docs",
+    input_schema: { type: "object", properties: { query: { type: "string" } } },
+  }
+  const bashTool = {
+    name: "Bash",
+    description: "Run a shell command",
+    input_schema: {
+      type: "object",
+      properties: { command: { type: "string" } },
+    },
+  }
+
+  const withSystemBlocks = (
+    blocks: Array<unknown>,
+  ): AnthropicMessagesPayload["messages"][number] =>
+    ({
+      role: "system",
+      content: blocks,
+    }) as unknown as AnthropicMessagesPayload["messages"][number]
+
+  const createPostCompactPayload = (
+    systemBlocks: Array<unknown>,
+    tools?: NonNullable<AnthropicMessagesPayload["tools"]>,
+  ): AnthropicMessagesPayload => ({
+    model: "gemini-2.5-pro",
+    max_tokens: 128,
+    ...(tools ? { tools } : {}),
+    messages: [
+      {
+        role: "user",
+        content:
+          "This session is being continued from a previous conversation.",
+      },
+      withSystemBlocks(systemBlocks),
+    ],
+  })
+
+  test("declares tools added by a post-compact system message and merges its text", () => {
+    const payload = createPostCompactPayload(
+      [
+        {
+          type: "tool_addition",
+          tool: { type: "tool_definition", definition: searchTool },
+        },
+        {
+          type: "tool_addition",
+          tool: { type: "tool_reference", name: "Bash" },
+        },
+        {
+          type: "text",
+          text: "The following skills are available: docs",
+          cache_control: { type: "ephemeral" },
+        },
+      ],
+      [bashTool],
+    )
+
+    normalizeSystemMessages(payload)
+
+    expect(payload.tools).toEqual([bashTool, searchTool])
+    expect(payload.messages).toEqual([
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "<system-reminder>\nThe following skills are available: docs\n</system-reminder>",
+            cache_control: { type: "ephemeral" },
+          },
+          {
+            type: "text",
+            text: "This session is being continued from a previous conversation.",
+          },
+        ],
+      },
+    ])
+  })
+
+  test("creates the tools list when the request had no tools", () => {
+    const payload = createPostCompactPayload([
+      {
+        type: "tool_addition",
+        tool: { type: "tool_definition", definition: searchTool },
+      },
+    ])
+
+    normalizeSystemMessages(payload)
+
+    expect(payload.tools).toEqual([searchTool])
+  })
+
+  test("removes tools withdrawn by a tool_removal block", () => {
+    const payload = createPostCompactPayload(
+      [
+        {
+          type: "tool_removal",
+          tool: { type: "tool_reference", name: "Bash" },
+        },
+      ],
+      [bashTool, searchTool],
+    )
+
+    normalizeSystemMessages(payload)
+
+    expect(payload.tools).toEqual([searchTool])
+  })
+
+  test("does not declare the same tool twice", () => {
+    const payload = createPostCompactPayload(
+      [
+        {
+          type: "tool_addition",
+          tool: { type: "tool_definition", definition: searchTool },
+        },
+        {
+          type: "tool_addition",
+          tool: { type: "tool_definition", definition: searchTool },
+        },
+      ],
+      [bashTool, searchTool],
+    )
+
+    normalizeSystemMessages(payload)
+
+    expect(payload.tools).toEqual([bashTool, searchTool])
+  })
+
+  test("ignores tool additions without a usable definition", () => {
+    const payload = createPostCompactPayload(
+      [
+        { type: "tool_addition" },
+        { type: "tool_addition", tool: { type: "tool_definition" } },
+        {
+          type: "tool_addition",
+          tool: { type: "tool_definition", definition: { name: "no-schema" } },
+        },
+        {
+          type: "tool_removal",
+          tool: { type: "tool_reference" },
+        },
+      ],
+      [bashTool],
+    )
+
+    normalizeSystemMessages(payload)
+
+    expect(payload.tools).toEqual([bashTool])
+  })
+
+  test("leaves messages untouched when the system message has no text", () => {
+    const payload = createPostCompactPayload(
+      [
+        {
+          type: "tool_addition",
+          tool: { type: "tool_definition", definition: searchTool },
+        },
+      ],
+      [bashTool],
+    )
+    payload.messages.push({
+      role: "user",
+      content: "next question",
+    })
+    payload.messages.push(withSystemBlocks([]))
+
+    normalizeSystemMessages(payload)
+
+    expect(payload.tools).toEqual([bashTool, searchTool])
+    expect(payload.messages).toEqual([
+      {
+        role: "user",
+        content:
+          "This session is being continued from a previous conversation.",
+      },
+      { role: "user", content: "next question" },
+    ])
+  })
+
+  test("skips blocks that carry no text instead of throwing", () => {
+    const payload = createPostCompactPayload([
+      { type: "text", cache_control: { type: "ephemeral" } },
+      null,
+      { type: "text", text: "keep answers short" },
+    ])
+
+    expect(() => normalizeSystemMessages(payload)).not.toThrow()
+
+    expect(payload.messages).toEqual([
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "<system-reminder>\nkeep answers short\n</system-reminder>",
+          },
+          {
+            type: "text",
+            text: "This session is being continued from a previous conversation.",
           },
         ],
       },
